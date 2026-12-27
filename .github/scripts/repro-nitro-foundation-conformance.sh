@@ -19,13 +19,21 @@ LABEL=${LABEL:-unnamed}
 FULL_BUILDS=${FULL_BUILDS:-8}
 FULL_BUILD_BUDGET_MIN=${FULL_BUILD_BUDGET_MIN:-40}
 TOTAL_BUDGET_MIN=${TOTAL_BUDGET_MIN:-110}
-# mode:module-cache:index-store:iterations
+# mode:module-cache:index-store:iterations[:jobs]
 #   mode          all  = every frontend job of both architectures at once (like a build)
 #                 each = one compile job at a time, state prepared before each job
 #   module cache  cold = wiped first, warm = left as the previous step left it
-#   index store   fresh = wiped first, warm = left alone, off = index flags removed
-ROUNDS=${ROUNDS:-"all:cold:fresh:8 all:warm:fresh:10 all:cold:off:6 each:warm:fresh:3 each:cold:fresh:1"}
-JOBS_OVERRIDE=${JOBS_OVERRIDE:-}       # replace the driver's -jN (changes how files are grouped)
+#   index store   fresh          = wiped first
+#                 fresh-noclang  = wiped first, plus -index-ignore-clang-modules
+#                                  (no index data and no symbolic interfaces for Clang modules)
+#                 fresh-nosystem = wiped first, minus -index-system-modules
+#                                  (system Swift modules such as Foundation are not indexed)
+#                 warm           = left alone
+#                 off            = index flags removed
+#   jobs          the driver's -jN, which decides how the files are grouped into compile
+#                 jobs (1 = one job for all files, 16 = one file per job); default: as built
+ROUNDS=${ROUNDS:-"each:warm:fresh:3 each:warm:fresh-noclang:2 each:warm:fresh-nosystem:2 each:warm:fresh:2:16 each:warm:fresh:2:1 all:warm:fresh:8 all:cold:fresh:6 all:cold:off:4 each:cold:fresh:1"}
+JOBS_OVERRIDE=${JOBS_OVERRIDE:-}       # default -jN for rounds that do not name one
 XCODEBUILD_EXTRA=${XCODEBUILD_EXTRA:-} # extra build settings, e.g. COMPILER_INDEX_STORE_ENABLE=NO
 DERIVED_DATA=${DERIVED_DATA:-}         # empty on CI: Xcode's default location, as in the nightly job
 SIG="not found in referenced module 'Foundation'"
@@ -97,7 +105,7 @@ failing_groups() {
 
 DRIVER_SOURCE=$OUT_DIR/driver-source.log
 phase_a() {
-  local i log s rc secs n groups note
+  local i log s rc secs n groups note store
   for i in $(seq 1 "$FULL_BUILDS"); do
     if [ "$i" -gt 1 ] && over_budget "$FULL_BUILD_BUDGET_MIN"; then
       echo "full builds: time budget used after $((i - 1)) builds"
@@ -115,6 +123,10 @@ phase_a() {
     if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
       note="other: $(grep -m1 -E 'error: |error:|\*\* BUILD FAILED' "$log" | cut -c1-200 | tr '\t' ' ')"
     fi
+    store=$(grep -m1 -o -E -- ' -index-store-path [^ ]+' "$log" | awk '{print $2}')
+    if [ -n "$store" ]; then
+      note="$note symif=$(find "$store/interfaces" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    fi
     printf 'A\tfull-build\t%s\t0\tall\txcodebuild\t%s\t%s\t%s\t%s\t%s\n' \
       "$i" "$rc" "$n" "$s" "$(( s + secs * 1000 ))" "$note" >> "$RESULTS"
     echo "full build #$i: rc=$rc ${secs}s conformance_errors=$n ${note}"
@@ -128,7 +140,7 @@ phase_a() {
 # ---------------------------------------------------------------- phase B
 
 DRV=$OUT_DIR/driver-commands.txt
-JOBS=$OUT_DIR/frontend-jobs.txt
+JOBS=""
 MODCACHE=""; INDEXSTORE=""; SESSION=""; WORKDIR=""
 
 driver_arg() { grep -o -E -- " $1 [^ ]+" "$DRV" | awk '{print $2}'; }
@@ -158,15 +170,23 @@ prepare_replay() {
     *) echo "replay: unexpected index store path, skipping"; return 1 ;;
   esac
 
+  [ -s "$DRV" ]
+}
+
+# Sets JOBS to the list of frontend jobs the driver plans for -j$1 (empty = as built).
+select_jobs() {
+  local j=${1:-$JOBS_OVERRIDE} tag cmd k=0
+  tag=${j:-default}
+  JOBS=$OUT_DIR/frontend-jobs-j$tag.txt
+  [ -f "$JOBS" ] && return 0
   : > "$JOBS"
-  local cmd k=0
   while IFS= read -r cmd; do
     k=$((k + 1))
     cmd=$(printf '%s' "$cmd" | sed -E 's/ -incremental / /; s/ -use-frontend-parseable-output / /')
-    if [ -n "$JOBS_OVERRIDE" ]; then
-      cmd=$(printf '%s' "$cmd" | sed -E "s/ -j[0-9]+ / -j$JOBS_OVERRIDE /")
+    if [ -n "$j" ]; then
+      cmd=$(printf '%s' "$cmd" | sed -E "s/ -j[0-9]+ / -j$j /")
     fi
-    (cd "$WORKDIR" && sh -c "$cmd -driver-print-jobs") 2> "$OUT_DIR/print-jobs-$k.err" \
+    (cd "$WORKDIR" && sh -c "$cmd -driver-print-jobs") 2> "$OUT_DIR/print-jobs-j$tag-$k.err" \
       | grep -E 'swift-frontend.* -frontend ' >> "$JOBS"
   done < "$DRV"
 
@@ -174,7 +194,7 @@ prepare_replay() {
   local map copy n=0
   for map in $(grep -o -E -- '-supplementary-output-file-map [^ ]+' "$JOBS" | awk '{print $2}' | sort -u); do
     n=$((n + 1))
-    copy=$OUT_DIR/maps/supplementary-$n
+    copy=$OUT_DIR/maps/supplementary-j$tag-$n
     if cp "$map" "$copy" 2>/dev/null; then
       sed -i '' "s#$map#$copy#g" "$JOBS"
     else
@@ -182,14 +202,12 @@ prepare_replay() {
     fi
   done
 
-  local total
+  local total ln
   total=$(wc -l < "$JOBS" | tr -d ' ')
-  echo "replay: $total frontend jobs"
-  local ln
+  echo "replay: -j$tag gives $total frontend jobs"
   for ln in $(seq 1 "$total"); do
     echo "  job $ln: $(job_arch "$ln") $(job_label "$ln")"
   done
-  [ "$total" -gt 0 ]
 }
 
 job_cmd() { sed -n "${1}p" "$JOBS"; }
@@ -200,22 +218,29 @@ job_label() {
   if [ -n "$p" ]; then echo "$p"; else echo emit-module; fi
 }
 
-prepare_state() { # $1 = cold|warm, $2 = fresh|warm|off
+prepare_state() { # $1 = cold|warm, $2 = index mode
   if [ "$1" = cold ]; then rm -rf "$MODCACHE"; fi
   mkdir -p "$MODCACHE"
   if [ -n "$SESSION" ]; then
     mkdir -p "$(dirname "$SESSION")"
     touch "$SESSION"
   fi
-  if [ "$2" = fresh ] && [ -n "$INDEXSTORE" ]; then rm -rf "$INDEXSTORE"; fi
+  case "$2" in
+    fresh*) if [ -n "$INDEXSTORE" ]; then rm -rf "$INDEXSTORE"; fi ;;
+  esac
 }
 
 run_job() { # round iter jobno index-mode
   local round=$1 iter=$2 ln=$3 idx=$4 cmd log s e rc n note=""
   cmd=$(job_cmd "$ln")
-  if [ "$idx" = off ]; then
-    cmd=$(printf '%s' "$cmd" | sed -E 's/ -index-store-path [^ ]+//g; s/ -index-unit-output-path [^ ]+//g; s/ -index-system-modules//g; s/ -index-ignore-[a-z-]+//g')
-  fi
+  case "$idx" in
+    off)
+      cmd=$(printf '%s' "$cmd" | sed -E 's/ -index-store-path [^ ]+//g; s/ -index-unit-output-path [^ ]+//g; s/ -index-system-modules//g; s/ -index-ignore-[a-z-]+//g') ;;
+    *-noclang)
+      cmd="$cmd -index-ignore-clang-modules" ;;
+    *-nosystem)
+      cmd=$(printf '%s' "$cmd" | sed -E 's/ -index-system-modules//g') ;;
+  esac
   log=$OUT_DIR/logs/$round-$iter-job$ln.log
   s=$(now_ms)
   (cd "$WORKDIR" && sh -c "$cmd") > "$log" 2>&1
@@ -223,16 +248,27 @@ run_job() { # round iter jobno index-mode
   e=$(now_ms)
   n=$(grep -c -F "$SIG" "$log")
   if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
-    note="other: $(grep -m1 -E 'error' "$log" | cut -c1-200 | tr '\t' ' ')"
+    note="other: $(grep -m1 -E 'error' "$log" | cut -c1-200 | tr '\t' ' ') "
+  fi
+  if [ -n "$INDEXSTORE" ]; then
+    # What the index store holds when this job ends: symbolic interfaces of Clang modules
+    # and units (one per indexed file or module).
+    note="${note}symif=$(find "$INDEXSTORE/interfaces" -type f 2>/dev/null | wc -l | tr -d ' ') units=$(find "$INDEXSTORE" -path '*/units/*' -type f 2>/dev/null | wc -l | tr -d ' ')"
   fi
   printf 'B\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$round" "$iter" "$ln" "$(job_arch "$ln")" "$(job_label "$ln")" "$rc" "$n" "$s" "$e" "$note" >> "$RESULTS"
   if [ "$rc" -eq 0 ]; then rm -f "$log"; else gzip -f "$log"; fi
 }
 
-run_round() { # mode module-cache index iterations
-  local mode=$1 mc=$2 idx=$3 iters=$4 round="$1-$2-$3" i ln total failed
+run_round() { # mode module-cache index iterations [jobs]
+  local mode=$1 mc=$2 idx=$3 iters=$4 j=${5:-} round="$1-$2-$3" i ln total failed
+  [ -n "$j" ] && round="$round-j$j"
+  select_jobs "$j"
   total=$(wc -l < "$JOBS" | tr -d ' ')
+  if [ "$total" -eq 0 ]; then
+    echo "round $round: the driver printed no jobs, skipping"
+    return
+  fi
   if [ "$idx" != off ] && [ -z "$INDEXSTORE" ]; then
     echo "round $round: the build has no index store, skipping"
     return
@@ -283,7 +319,7 @@ summary() {
   echo "### Full clean builds (same command as the nightly job)"
   echo
   awk -F'\t' '
-    $1 == "A" { n++; if ($7 != 0) bad++; if ($8 > 0) { f++; g[$11]++ } else if ($7 != 0) o[$11]++ }
+    $1 == "A" { k = $11; sub(/ ?symif=.*/, "", k); n++; if ($7 != 0) bad++; if ($8 > 0) { f++; g[k]++ } else if ($7 != 0) o[k]++ }
     END {
       printf "| builds | failed | failed with the Foundation conformance error |\n|---|---|---|\n| %d | %d | %d |\n\n", n, bad, f
       for (k in g) printf "- %d× error in `%s`\n", g[k], k
@@ -310,14 +346,14 @@ summary() {
   echo
   echo "Other replay failures:"
   echo
-  awk -F'\t' '$1 == "B" && $8 == 0 && $7 != 0 { c[$2 "  " $5 ":" $6 "  " $11]++ } END { for (k in c) printf "- %d× %s\n", c[k], k }' "$RESULTS" | sort -k3 | head -20
+  awk -F'\t' '$1 == "B" && $8 == 0 && $7 != 0 { n = $11; sub(/ ?symif=.*/, "", n); c[$2 "  " $5 ":" $6 "  " n]++ } END { for (k in c) printf "- %d× %s\n", c[k], k }' "$RESULTS" | sort -k3 | head -20
 }
 
 phase_a
 if prepare_replay; then
   for spec in $ROUNDS; do
-    IFS=: read -r mode mc idx iters <<< "$spec"
-    run_round "$mode" "$mc" "$idx" "$iters"
+    IFS=: read -r mode mc idx iters j <<< "$spec"
+    run_round "$mode" "$mc" "$idx" "$iters" "$j"
   done
 fi
 

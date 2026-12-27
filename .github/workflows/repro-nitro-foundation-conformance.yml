@@ -63,7 +63,12 @@ jobs:
         with:
           node-version: 24
       - name: Setup Bun
+        id: setup-bun
+        continue-on-error: true
         uses: oven-sh/setup-bun@v2
+      - name: Setup Bun again after a failed download
+        if: ${{ steps.setup-bun.outcome == 'failure' }}
+        run: npm install -g bun
 
       # From here to the build, the same steps as .github/actions/test-library-on-nightly.
       - name: Create new app
