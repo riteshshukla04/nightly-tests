@@ -37,21 +37,40 @@ jobs:
           # Round 1 (run 52172209079, first commits of this branch): Nitro 0.37.2 / 0.37.1 /
           # index store off / Xcode 26.4.1.
           # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
-          # Round 3, here: stage the suspected sequence one compile job at a time. A job
-          # finds Foundation already indexed by another job, but has to write the symbolic
-          # interface of the C++ Clang modules itself.
-          # All jobs: Nitro 0.37.2 on Xcode 26.3 (Swift 6.2.4), like the nightly job.
+          # Its remarks show what every failing compile job did, in this order:
+          #   1. it did not index the Swift standard library (another job already had),
+          #   2. it wrote the symbolic interface of the NitroModules Clang module,
+          #   3. it indexed Foundation, and the errors came out there.
+          # Round 3, here, stages that sequence one compile job at a time.
+          # All jobs: Xcode 26.3 (Swift 6.2.4), like the nightly job.
           - name: staged-sequence
             swift-flags: -Xfrontend -Rindexing-system-module -Xfrontend -Rmodule-recovery
             scheme: NitroModules
             full-builds: 2
-            rounds: seeded:warm:nosymif:3 seeded:warm:nosymif:3::inc seeded:warm:keep:1 seeded:warm:nounits:1 each:warm:fresh:1
+            rounds: seeded:warm:nosymif:3 seeded:warm:keep:2 seeded:warm:nosymif:2::inc seededfull:warm:nosymif:1 each:warm:fresh:1
           # Same, and the compiler stops with a stack trace at the first error it reports.
           - name: staged-sequence-stack-trace
             swift-flags: -Xfrontend -Rindexing-system-module -Xllvm -swift-diagnostics-assert-on-error
             scheme: NitroModules
             full-builds: 2
-            rounds: seeded:warm:nosymif:2 seeded:warm:nosymif:2::inc
+            rounds: seeded:warm:nosymif:2
+          # System Swift modules such as Foundation are not indexed (lost its runner in round 2).
+          - name: no-system-module-index
+            swift-flags: -index-ignore-system-modules -Xfrontend -Rindexing-system-module
+            full-builds: 12
+            rounds: none
+          # An app that also has a Nitro library, as in the nightly job.
+          - name: with-nitro-fetch
+            packages: react-native-nitro-fetch react-native-nitro-modules@0.37.2
+            full-builds: 10
+            rounds: none
+          # Same app, index-while-building off for the NitroModules pod only: does the
+          # failure go away, or move to the next pod that mixes Swift and C++?
+          - name: with-nitro-fetch-nitromodules-index-off
+            packages: react-native-nitro-fetch react-native-nitro-modules@0.37.2
+            pod-xcconfig: COMPILER_INDEX_STORE_ENABLE=NO
+            full-builds: 10
+            rounds: none
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -84,7 +103,7 @@ jobs:
         run: |
           cd /tmp/RNApp
           for _ in 1 2 3; do
-            if bun add react-native-nitro-modules@0.37.2; then
+            if bun add ${{ matrix.packages || 'react-native-nitro-modules@0.37.2' }}; then
               exit 0
             fi
             rm -rf node_modules bun.lock bun.lockb
@@ -93,15 +112,22 @@ jobs:
           done
           exit 1
 
-      - name: Add Swift flags to the NitroModules pod
-        if: ${{ matrix.swift-flags }}
+      - name: Change the NitroModules pod's build settings
+        if: ${{ matrix.swift-flags || matrix.pod-xcconfig }}
         env:
           SWIFT_FLAGS: ${{ matrix.swift-flags }}
+          POD_XCCONFIG: ${{ matrix.pod-xcconfig }}
         run: |
           set -euo pipefail
           spec=/tmp/RNApp/node_modules/react-native-nitro-modules/NitroModules.podspec
-          perl -0pi -e 's/(\n\s*s\.pod_target_xcconfig = xcconfig)/\n  xcconfig["OTHER_SWIFT_FLAGS"] = "\$(inherited) $ENV{SWIFT_FLAGS}"$1/' "$spec"
-          grep -n 'OTHER_SWIFT_FLAGS' "$spec"
+          if [ -n "$SWIFT_FLAGS" ]; then
+            perl -0pi -e 's/(\n\s*s\.pod_target_xcconfig = xcconfig)/\n  xcconfig["OTHER_SWIFT_FLAGS"] = "\$(inherited) $ENV{SWIFT_FLAGS}"$1/' "$spec"
+          fi
+          if [ -n "$POD_XCCONFIG" ]; then
+            KEY=${POD_XCCONFIG%%=*} VALUE=${POD_XCCONFIG#*=} \
+              perl -0pi -e 's/(\n\s*s\.pod_target_xcconfig = xcconfig)/\n  xcconfig["$ENV{KEY}"] = "$ENV{VALUE}"$1/' "$spec"
+          fi
+          grep -n -B3 'pod_target_xcconfig = xcconfig' "$spec"
 
       - name: Setup xcode
         uses: maxim-lobanov/setup-xcode@v1
