@@ -1,0 +1,124 @@
+name: 'Repro: NitroModules Foundation conformance error'
+
+# Investigates the intermittent iOS failure of Nitro-based libraries in the nightly run:
+#
+#   error: Conformance of 'NS…' to 'NSCopying' not found in referenced module 'Foundation'
+#
+# Each job builds the same app the nightly job builds, many times over, and writes the
+# counts to the job summary. Nothing here reports anywhere else.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - repro/nitro-foundation-conformance
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repro-nitro-foundation-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The nightly of the failing run 52113826546.
+  REACT_NATIVE_VERSION: 0.90.0-nightly-20261227-487484e8c
+
+jobs:
+  repro:
+    name: '${{ matrix.name }} (${{ matrix.runner }})'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # What the nightly job builds today.
+          - name: nitro-0.37.2
+            runner: macos-26-intel
+            nitro: 0.37.2
+          # Same, with RuntimeError.swift as it was in 0.37.1 (no Foundation import, no LocalizedError).
+          - name: nitro-0.37.2-old-runtimeerror
+            runner: macos-26-intel
+            nitro: 0.37.2
+            old-runtimeerror: true
+          # The last version that never failed, on the runner type it never ran on.
+          - name: nitro-0.37.1
+            runner: macos-26-intel
+            nitro: 0.37.1
+          # Same as the first, without index-while-building.
+          - name: nitro-0.37.2-no-index-store
+            runner: macos-26-intel
+            nitro: 0.37.2
+            xcodebuild-extra: COMPILER_INDEX_STORE_ENABLE=NO
+          # The runner type the nightly job used until 2026-12-23.
+          - name: nitro-0.37.2
+            runner: macos-26
+            nitro: 0.37.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      # From here to the build, the same steps as .github/actions/test-library-on-nightly.
+      - name: Create new app
+        run: |
+          cd /tmp
+          npx @react-native-community/cli init RNApp --skip-install --version "$REACT_NATIVE_VERSION"
+      - name: Add Nitro Modules
+        run: |
+          cd /tmp/RNApp
+          bun add react-native-nitro-modules@${{ matrix.nitro }}
+
+      - name: Put back RuntimeError.swift from 0.37.1
+        if: ${{ matrix.old-runtimeerror }}
+        run: |
+          set -euo pipefail
+          target=/tmp/RNApp/node_modules/react-native-nitro-modules/apple/core/core/RuntimeError.swift
+          grep -q 'LocalizedError' "$target"
+          mkdir /tmp/nitro-0.37.1 && cd /tmp/nitro-0.37.1
+          npm pack react-native-nitro-modules@0.37.1 --silent
+          tar -xzf react-native-nitro-modules-0.37.1.tgz package/ios/core/RuntimeError.swift
+          cp package/ios/core/RuntimeError.swift "$target"
+          if grep -q -E 'LocalizedError|import Foundation' "$target"; then
+            echo "RuntimeError.swift still has the 0.37.2 change"
+            exit 1
+          fi
+          cat "$target"
+
+      - name: Setup xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 26.3.0
+      - name: Install pods
+        run: |
+          set -euo pipefail
+          cd /tmp/RNApp/ios
+          bundle install
+          # Initialize the CDN explicitly, including after a partial setup.
+          if [ ! -f "$HOME/.cocoapods/repos/trunk/.url" ]; then
+            bundle exec pod repo remove trunk || true
+            bundle exec pod repo add-cdn trunk https://cdn.cocoapods.org/
+          fi
+          RCT_USE_RN_DEP=1 RCT_USE_PREBUILT_RNCORE=1 bundle exec pod install --repo-update
+
+      - name: Build repeatedly and count failures
+        env:
+          LABEL: '${{ matrix.name }} on ${{ matrix.runner }}'
+          OUT_DIR: ${{ runner.temp }}/repro-results
+          XCODEBUILD_EXTRA: ${{ matrix.xcodebuild-extra }}
+        run: bash .github/scripts/repro-nitro-foundation-conformance.sh
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-${{ matrix.name }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/repro-results
+          if-no-files-found: warn
+          retention-days: 14
