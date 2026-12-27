@@ -51,6 +51,11 @@ jobs:
             runner: macos-26-intel
             nitro: 0.37.2
             xcodebuild-extra: COMPILER_INDEX_STORE_ENABLE=NO
+          # Same as the first, on the next Xcode (Swift 6.3 instead of 6.2).
+          - name: nitro-0.37.2-xcode-26.4.1
+            runner: macos-26-intel
+            nitro: 0.37.2
+            xcode: 26.4.1
           # The runner type the nightly job used until 2026-12-23.
           - name: nitro-0.37.2
             runner: macos-26
@@ -71,14 +76,30 @@ jobs:
         run: npm install -g bun
 
       # From here to the build, the same steps as .github/actions/test-library-on-nightly.
+      # The downloads below fail now and then; the nightly job retries them too.
       - name: Create new app
         run: |
           cd /tmp
-          npx @react-native-community/cli init RNApp --skip-install --version "$REACT_NATIVE_VERSION"
+          for _ in 1 2 3; do
+            if npx @react-native-community/cli init RNApp --skip-install --version "$REACT_NATIVE_VERSION"; then
+              exit 0
+            fi
+            rm -rf RNApp
+            sleep 15
+          done
+          exit 1
       - name: Add Nitro Modules
         run: |
           cd /tmp/RNApp
-          bun add react-native-nitro-modules@${{ matrix.nitro }}
+          for _ in 1 2 3; do
+            if bun add react-native-nitro-modules@${{ matrix.nitro }}; then
+              exit 0
+            fi
+            rm -rf node_modules bun.lock bun.lockb
+            bun pm cache rm || true
+            sleep 15
+          done
+          exit 1
 
       - name: Put back RuntimeError.swift from 0.37.1
         if: ${{ matrix.old-runtimeerror }}
@@ -99,18 +120,29 @@ jobs:
       - name: Setup xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: 26.3.0
+          xcode-version: ${{ matrix.xcode || '26.3.0' }}
       - name: Install pods
         run: |
-          set -euo pipefail
           cd /tmp/RNApp/ios
-          bundle install
-          # Initialize the CDN explicitly, including after a partial setup.
-          if [ ! -f "$HOME/.cocoapods/repos/trunk/.url" ]; then
-            bundle exec pod repo remove trunk || true
-            bundle exec pod repo add-cdn trunk https://cdn.cocoapods.org/
-          fi
-          RCT_USE_RN_DEP=1 RCT_USE_PREBUILT_RNCORE=1 bundle exec pod install --repo-update
+          install_pods() {
+            bundle install || return 1
+            # Initialize the CDN explicitly, including after a partial setup.
+            if [ ! -f "$HOME/.cocoapods/repos/trunk/.url" ]; then
+              bundle exec pod repo remove trunk || true
+              bundle exec pod repo add-cdn trunk https://cdn.cocoapods.org/ || return 1
+            fi
+            RCT_USE_RN_DEP=1 RCT_USE_PREBUILT_RNCORE=1 bundle exec pod install --repo-update
+          }
+          for attempt in 1 2 3 4; do
+            if install_pods; then
+              exit 0
+            fi
+            echo "pod install failed (attempt $attempt); cleaning up like the nightly job's retry"
+            bundle exec pod deintegrate || true
+            rm -rf Pods Podfile.lock build
+            sleep 30
+          done
+          exit 1
 
       - name: Build repeatedly and count failures
         env:
