@@ -34,38 +34,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Round 1 (run 52172209079) compared Nitro 0.37.2 / 0.37.1 / index store off /
-          # Xcode 26.4.1. This round asks where in the compiler the error comes from.
+          # Round 1 (run 52172209079, first commits of this branch): Nitro 0.37.2 / 0.37.1 /
+          # index store off / Xcode 26.4.1.
+          # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
+          # Round 3, here: stage the suspected sequence one compile job at a time. A job
+          # finds Foundation already indexed by another job, but has to write the symbolic
+          # interface of the C++ Clang modules itself.
           # All jobs: Nitro 0.37.2 on Xcode 26.3 (Swift 6.2.4), like the nightly job.
-          #
-          # Remarks say when a compile job indexes a system module or writes the symbolic
-          # interface of a Clang module. Replays use the build's own command lines.
-          - name: remarks
+          - name: staged-sequence
             swift-flags: -Xfrontend -Rindexing-system-module -Xfrontend -Rmodule-recovery
-            full-builds: 10
-            rounds: each:warm:fresh:3::inc all:cold:fresh:5::inc all:warm:fresh:5::inc each:warm:fresh:1
-          # The compiler stops with a stack trace at the first error it reports.
-          - name: assert-on-error
-            swift-flags: -Xfrontend -Rindexing-system-module -Xllvm -swift-diagnostics-assert-on-error
-            full-builds: 10
-            rounds: each:warm:fresh:2::inc
-          # No index data and no symbolic interfaces for Clang modules.
-          - name: no-clang-module-index
-            swift-flags: -Xfrontend -index-ignore-clang-modules -Xfrontend -Rindexing-system-module
-            full-builds: 12
-            rounds: none
-          # System Swift modules such as Foundation are not indexed.
-          - name: no-system-module-index
-            swift-flags: -index-ignore-system-modules -Xfrontend -Rindexing-system-module
-            full-builds: 12
-            rounds: none
-          # Only the NitroModules pod and what it needs: many short builds, nothing else
-          # compiling next to it.
-          - name: nitro-scheme-only
-            swift-flags: -Xfrontend -Rindexing-system-module
             scheme: NitroModules
-            full-builds: 40
-            rounds: none
+            full-builds: 2
+            rounds: seeded:warm:nosymif:3 seeded:warm:nosymif:3::inc seeded:warm:keep:1 seeded:warm:nounits:1 each:warm:fresh:1
+          # Same, and the compiler stops with a stack trace at the first error it reports.
+          - name: staged-sequence-stack-trace
+            swift-flags: -Xfrontend -Rindexing-system-module -Xllvm -swift-diagnostics-assert-on-error
+            scheme: NitroModules
+            full-builds: 2
+            rounds: seeded:warm:nosymif:2 seeded:warm:nosymif:2::inc
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -159,7 +145,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro2-${{ matrix.name }}
+          name: repro3-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14

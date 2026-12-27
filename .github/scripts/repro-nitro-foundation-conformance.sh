@@ -23,6 +23,13 @@ SCHEME=${SCHEME:-RNApp}                # NitroModules = build only that pod and 
 # mode:module-cache:index-store:iterations[:jobs[:flavor]]
 #   mode          all  = every frontend job of both architectures at once (like a build)
 #                 each = one compile job at a time, state prepared before each job
+#                 seeded = one compile job at a time, each starting from the index store
+#                        that the first compile job of its architecture has just filled
+#                        alone; the index field then says what to take away again:
+#                          nosymif = the symbolic interfaces (the job must write them
+#                                    itself, while Foundation counts as already indexed)
+#                          nounits = units and records, keeping the symbolic interfaces
+#                          keep    = nothing
 #   module cache  cold = wiped first, warm = left as the previous step left it
 #   index store   fresh          = wiped first
 #                 fresh-noclang  = wiped first, plus -index-ignore-clang-modules
@@ -184,6 +191,7 @@ phase_a() {
 DRV=$OUT_DIR/driver-commands.txt
 JOBS=""
 MODCACHE=""; INDEXSTORE=""; SESSION=""; WORKDIR=""
+SNAP=${TMPDIR:-/tmp}/repro-index-snapshot.$$   # copy of a seeded index store
 
 driver_arg() { grep -o -E -- " $1 [^ ]+" "$DRV" | awk '{print $2}'; }
 
@@ -322,7 +330,7 @@ run_job() { # round iter jobno index-mode
 }
 
 run_round() { # mode module-cache index iterations [jobs [flavor]]
-  local mode=$1 mc=$2 idx=$3 iters=$4 j=${5:-} flavor=${6:-} round="$1-$2-$3" i ln total failed
+  local mode=$1 mc=$2 idx=$3 iters=$4 j=${5:-} flavor=${6:-} round="$1-$2-$3" i ln total failed arch seed
   [ -n "$j" ] && round="$round-j$j"
   [ -n "$flavor" ] && round="$round-$flavor"
   select_jobs "$j" "$flavor"
@@ -357,6 +365,32 @@ run_round() { # mode module-cache index iterations [jobs [flavor]]
       for ln in $failed; do
         run_job "$round+rerun" "$i" "$ln" "$idx"
       done
+    elif [ "$mode" = seeded ]; then
+      for arch in $(for ln in $(seq 1 "$total"); do job_arch "$ln"; done | sort -u); do
+        seed=""
+        for ln in $(seq 1 "$total"); do
+          [ "$(job_label "$ln")" = emit-module ] && continue
+          [ "$(job_arch "$ln")" = "$arch" ] || continue
+          over_budget "$TOTAL_BUDGET_MIN" && return
+          if [ -z "$seed" ]; then
+            seed=$ln
+            prepare_state "$mc" fresh
+            run_job "$round+seed" "$i" "$ln" fresh
+            rm -rf "$SNAP"
+            cp -Rp "$INDEXSTORE" "$SNAP"
+            continue
+          fi
+          rm -rf "$INDEXSTORE"
+          cp -Rp "$SNAP" "$INDEXSTORE"
+          case "$idx" in
+            nosymif) rm -rf "$INDEXSTORE/interfaces" ;;
+            nounits) find "$INDEXSTORE" -mindepth 1 -maxdepth 1 ! -name interfaces -exec rm -rf {} + ;;
+          esac
+          if [ -n "$SESSION" ]; then touch "$SESSION"; fi
+          run_job "$round" "$i" "$ln" "$idx"
+        done
+      done
+      rm -rf "$SNAP"
     else
       for ln in $(seq 1 "$total"); do
         [ "$(job_label "$ln")" = emit-module ] && continue
