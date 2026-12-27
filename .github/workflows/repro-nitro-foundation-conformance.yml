@@ -11,7 +11,8 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - repro/nitro-foundation-conformance
+      # One branch per round, so that a new round does not cancel a running one.
+      - 'repro/nitro-foundation-conformance**'
 
 permissions:
   contents: read
@@ -26,40 +27,45 @@ env:
 
 jobs:
   repro:
-    name: '${{ matrix.name }} (${{ matrix.runner }})'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 170
+    name: '${{ matrix.name }}'
+    runs-on: macos-26-intel
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          # What the nightly job builds today.
-          - name: nitro-0.37.2
-            runner: macos-26-intel
-            nitro: 0.37.2
-          # Same, with RuntimeError.swift as it was in 0.37.1 (no Foundation import, no LocalizedError).
-          - name: nitro-0.37.2-old-runtimeerror
-            runner: macos-26-intel
-            nitro: 0.37.2
-            old-runtimeerror: true
-          # The last version that never failed, on the runner type it never ran on.
-          - name: nitro-0.37.1
-            runner: macos-26-intel
-            nitro: 0.37.1
-          # Same as the first, without index-while-building.
-          - name: nitro-0.37.2-no-index-store
-            runner: macos-26-intel
-            nitro: 0.37.2
-            xcodebuild-extra: COMPILER_INDEX_STORE_ENABLE=NO
-          # Same as the first, on the next Xcode (Swift 6.3 instead of 6.2).
-          - name: nitro-0.37.2-xcode-26.4.1
-            runner: macos-26-intel
-            nitro: 0.37.2
-            xcode: 26.4.1
-          # The runner type the nightly job used until 2026-12-23.
-          - name: nitro-0.37.2
-            runner: macos-26
-            nitro: 0.37.2
+          # Round 1 (run 52172209079) compared Nitro 0.37.2 / 0.37.1 / index store off /
+          # Xcode 26.4.1. This round asks where in the compiler the error comes from.
+          # All jobs: Nitro 0.37.2 on Xcode 26.3 (Swift 6.2.4), like the nightly job.
+          #
+          # Remarks say when a compile job indexes a system module or writes the symbolic
+          # interface of a Clang module. Replays use the build's own command lines.
+          - name: remarks
+            swift-flags: -Xfrontend -Rindexing-system-module -Xfrontend -Rmodule-recovery
+            full-builds: 10
+            rounds: each:warm:fresh:3::inc all:cold:fresh:5::inc all:warm:fresh:5::inc each:warm:fresh:1
+          # The compiler stops with a stack trace at the first error it reports.
+          - name: assert-on-error
+            swift-flags: -Xfrontend -Rindexing-system-module -Xllvm -swift-diagnostics-assert-on-error
+            full-builds: 10
+            rounds: each:warm:fresh:2::inc
+          # No index data and no symbolic interfaces for Clang modules.
+          - name: no-clang-module-index
+            swift-flags: -Xfrontend -index-ignore-clang-modules -Xfrontend -Rindexing-system-module
+            full-builds: 12
+            rounds: none
+          # System Swift modules such as Foundation are not indexed.
+          - name: no-system-module-index
+            swift-flags: -index-ignore-system-modules -Xfrontend -Rindexing-system-module
+            full-builds: 12
+            rounds: none
+          # Only the NitroModules pod and what it needs: many short builds, nothing else
+          # compiling next to it.
+          - name: nitro-scheme-only
+            swift-flags: -Xfrontend -Rindexing-system-module
+            scheme: NitroModules
+            full-builds: 40
+            rounds: none
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -92,7 +98,7 @@ jobs:
         run: |
           cd /tmp/RNApp
           for _ in 1 2 3; do
-            if bun add react-native-nitro-modules@${{ matrix.nitro }}; then
+            if bun add react-native-nitro-modules@0.37.2; then
               exit 0
             fi
             rm -rf node_modules bun.lock bun.lockb
@@ -101,26 +107,20 @@ jobs:
           done
           exit 1
 
-      - name: Put back RuntimeError.swift from 0.37.1
-        if: ${{ matrix.old-runtimeerror }}
+      - name: Add Swift flags to the NitroModules pod
+        if: ${{ matrix.swift-flags }}
+        env:
+          SWIFT_FLAGS: ${{ matrix.swift-flags }}
         run: |
           set -euo pipefail
-          target=/tmp/RNApp/node_modules/react-native-nitro-modules/apple/core/core/RuntimeError.swift
-          grep -q 'LocalizedError' "$target"
-          mkdir /tmp/nitro-0.37.1 && cd /tmp/nitro-0.37.1
-          npm pack react-native-nitro-modules@0.37.1 --silent
-          tar -xzf react-native-nitro-modules-0.37.1.tgz package/ios/core/RuntimeError.swift
-          cp package/ios/core/RuntimeError.swift "$target"
-          if grep -q -E 'LocalizedError|import Foundation' "$target"; then
-            echo "RuntimeError.swift still has the 0.37.2 change"
-            exit 1
-          fi
-          cat "$target"
+          spec=/tmp/RNApp/node_modules/react-native-nitro-modules/NitroModules.podspec
+          perl -0pi -e 's/(\n\s*s\.pod_target_xcconfig = xcconfig)/\n  xcconfig["OTHER_SWIFT_FLAGS"] = "\$(inherited) $ENV{SWIFT_FLAGS}"$1/' "$spec"
+          grep -n 'OTHER_SWIFT_FLAGS' "$spec"
 
       - name: Setup xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: ${{ matrix.xcode || '26.3.0' }}
+          xcode-version: '26.3.0'
       - name: Install pods
         run: |
           cd /tmp/RNApp/ios
@@ -146,16 +146,20 @@ jobs:
 
       - name: Build repeatedly and count failures
         env:
-          LABEL: '${{ matrix.name }} on ${{ matrix.runner }}'
+          LABEL: '${{ matrix.name }}'
           OUT_DIR: ${{ runner.temp }}/repro-results
-          XCODEBUILD_EXTRA: ${{ matrix.xcodebuild-extra }}
+          SCHEME: ${{ matrix.scheme || 'RNApp' }}
+          FULL_BUILDS: ${{ matrix.full-builds }}
+          FULL_BUILD_BUDGET_MIN: 40
+          TOTAL_BUDGET_MIN: 70
+          ROUNDS: ${{ matrix.rounds }}
         run: bash .github/scripts/repro-nitro-foundation-conformance.sh
 
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro-${{ matrix.name }}-${{ matrix.runner }}
+          name: repro2-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14

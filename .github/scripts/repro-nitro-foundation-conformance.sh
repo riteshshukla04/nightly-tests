@@ -19,7 +19,8 @@ LABEL=${LABEL:-unnamed}
 FULL_BUILDS=${FULL_BUILDS:-8}
 FULL_BUILD_BUDGET_MIN=${FULL_BUILD_BUDGET_MIN:-40}
 TOTAL_BUDGET_MIN=${TOTAL_BUDGET_MIN:-110}
-# mode:module-cache:index-store:iterations[:jobs]
+SCHEME=${SCHEME:-RNApp}                # NitroModules = build only that pod and what it needs
+# mode:module-cache:index-store:iterations[:jobs[:flavor]]
 #   mode          all  = every frontend job of both architectures at once (like a build)
 #                 each = one compile job at a time, state prepared before each job
 #   module cache  cold = wiped first, warm = left as the previous step left it
@@ -32,11 +33,15 @@ TOTAL_BUDGET_MIN=${TOTAL_BUDGET_MIN:-110}
 #                 off            = index flags removed
 #   jobs          the driver's -jN, which decides how the files are grouped into compile
 #                 jobs (1 = one job for all files, 16 = one file per job); default: as built
+#   flavor        inc = keep -incremental and parseable output, so every compile job gets
+#                 the same command line as under xcodebuild (it also writes .swiftdeps)
+# ROUNDS=none skips the replays.
 ROUNDS=${ROUNDS:-"each:warm:fresh:3 each:warm:fresh-noclang:2 each:warm:fresh-nosystem:2 each:warm:fresh:2:16 each:warm:fresh:2:1 all:warm:fresh:8 all:cold:fresh:6 all:cold:off:4 each:cold:fresh:1"}
 JOBS_OVERRIDE=${JOBS_OVERRIDE:-}       # default -jN for rounds that do not name one
 XCODEBUILD_EXTRA=${XCODEBUILD_EXTRA:-} # extra build settings, e.g. COMPILER_INDEX_STORE_ENABLE=NO
 DERIVED_DATA=${DERIVED_DATA:-}         # empty on CI: Xcode's default location, as in the nightly job
 SIG="not found in referenced module 'Foundation'"
+[ "$ROUNDS" = none ] && ROUNDS=""
 
 START=$(date +%s)
 mkdir -p "$OUT_DIR/logs" "$OUT_DIR/maps"
@@ -56,7 +61,9 @@ over_budget() { [ "$(date +%s)" -ge $(( START + $1 * 60 )) ]; }
   echo "swift: $(xcrun swift-frontend -version 2>&1 | head -1)"
   echo "nitro: $(node -p "require('$APP_DIR/node_modules/react-native-nitro-modules/package.json').version" 2>/dev/null)"
   echo "react-native: $(node -p "require('$APP_DIR/node_modules/react-native/package.json').version" 2>/dev/null)"
+  echo "scheme: $SCHEME"
   echo "xcodebuild extra: ${XCODEBUILD_EXTRA:-none}"
+  echo "extra swift flags on NitroModules: $(grep -m1 -o -E 'OTHER_SWIFT_FLAGS"\] = .*' "$APP_DIR/node_modules/react-native-nitro-modules/NitroModules.podspec" 2>/dev/null | cut -d= -f2- || true)"
   echo "rounds: $ROUNDS"
 } | tee "$OUT_DIR/environment.txt"
 
@@ -81,10 +88,32 @@ wipe_derived_data() {
 }
 
 full_build() { # $1 = log file
-  local args=(build -workspace RNApp.xcworkspace -scheme RNApp -sdk iphonesimulator)
+  local args=(build -workspace RNApp.xcworkspace -scheme "$SCHEME" -sdk iphonesimulator)
   [ -n "$DERIVED_DATA" ] && args+=(-derivedDataPath "$DERIVED_DATA")
   # shellcheck disable=SC2086
   (cd "$APP_DIR/ios" && xcodebuild "${args[@]}" $XCODEBUILD_EXTRA) > "$1" 2>&1
+}
+
+# While a build runs, once a second: which of NitroModules' Swift frontend processes are
+# alive (pid, parent, elapsed, target, kind, primary files) and which symbolic interfaces
+# the index store holds. Runs until killed.
+sampler() { # $1 = output file
+  local root=${DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData}
+  while :; do
+    printf '== %s\n' "$(perl -MTime::HiRes=time -e 'printf "%.1f", time()')"
+    ps -axww -o pid=,ppid=,etime=,command= | awk '
+      /swift-frontend/ && /-module-name NitroModules/ {
+        prim = ""; tgt = "?"
+        for (i = 1; i <= NF; i++) {
+          if ($i == "-primary-file") { n = split($(i + 1), a, "/"); prim = prim a[n] "," }
+          if ($i == "-target") tgt = $(i + 1)
+        }
+        print "P", $1, $2, $3, tgt, (($0 ~ / -emit-module /) ? "emit-module" : "compile"), prim
+      }'
+    find "$root" -path '*/Index.noindex/DataStore/interfaces/*' -type f \
+      -exec stat -f 'I %Sm %z %N' -t '%H:%M:%S' {} + 2>/dev/null | sed -E 's#/.*/##'
+    sleep 1
+  done > "$1" 2>/dev/null
 }
 
 # Which compile groups printed the error in an xcodebuild log.
@@ -105,7 +134,7 @@ failing_groups() {
 
 DRIVER_SOURCE=$OUT_DIR/driver-source.log
 phase_a() {
-  local i log s rc secs n groups note store
+  local i log s rc secs n groups note store crashes spid
   for i in $(seq 1 "$FULL_BUILDS"); do
     if [ "$i" -gt 1 ] && over_budget "$FULL_BUILD_BUDGET_MIN"; then
       echo "full builds: time budget used after $((i - 1)) builds"
@@ -113,9 +142,14 @@ phase_a() {
     fi
     wipe_derived_data
     log=$OUT_DIR/logs/full-build-$i.log
+    sampler "$OUT_DIR/logs/full-build-$i-timeline.txt" &
+    spid=$!
     s=$(now_ms)
     full_build "$log"
     rc=$?
+    kill "$spid" 2>/dev/null
+    wait "$spid" 2>/dev/null
+    gzip -f "$OUT_DIR/logs/full-build-$i-timeline.txt"
     secs=$(( ($(now_ms) - s) / 1000 ))
     n=$(grep -c -F "$SIG" "$log")
     groups=$(failing_groups "$log")
@@ -123,9 +157,17 @@ phase_a() {
     if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
       note="other: $(grep -m1 -E 'error: |error:|\*\* BUILD FAILED' "$log" | cut -c1-200 | tr '\t' ' ')"
     fi
+    crashes=$(grep -c -E '^Stack dump:|We emitted an error' "$log")
+    if [ "$crashes" -gt 0 ]; then note="$note crashes=$crashes"; fi
     store=$(grep -m1 -o -E -- ' -index-store-path [^ ]+' "$log" | awk '{print $2}')
     if [ -n "$store" ]; then
       note="$note symif=$(find "$store/interfaces" -type f 2>/dev/null | wc -l | tr -d ' ')"
+      # Symbolic interfaces and module units (name, size, modification time).
+      {
+        find "$store/interfaces" -type f -exec stat -f '%Sm %z %N' -t '%H:%M:%S' {} + 2>/dev/null
+        find "$store" -path '*/units/*' -type f \( -name '*.swiftinterface-*' -o -name '*.pcm-*' -o -name '*.swiftmodule-*' \) \
+          -exec stat -f '%Sm %z %N' -t '%H:%M:%S' {} + 2>/dev/null
+      } | sed "s#$store/##" | sort | gzip > "$OUT_DIR/logs/full-build-$i-indexstore.txt.gz"
     fi
     printf 'A\tfull-build\t%s\t0\tall\txcodebuild\t%s\t%s\t%s\t%s\t%s\n' \
       "$i" "$rc" "$n" "$s" "$(( s + secs * 1000 ))" "$note" >> "$RESULTS"
@@ -174,15 +216,26 @@ prepare_replay() {
 }
 
 # Sets JOBS to the list of frontend jobs the driver plans for -j$1 (empty = as built).
+# $2 = inc keeps the build's -incremental and parseable-output flags.
 select_jobs() {
-  local j=${1:-$JOBS_OVERRIDE} tag cmd k=0
+  local j=${1:-$JOBS_OVERRIDE} flavor=${2:-} tag cmd k=0 ofm
   tag=${j:-default}
+  [ "$flavor" = inc ] && tag="$tag-inc"
   JOBS=$OUT_DIR/frontend-jobs-j$tag.txt
   [ -f "$JOBS" ] && return 0
   : > "$JOBS"
   while IFS= read -r cmd; do
     k=$((k + 1))
-    cmd=$(printf '%s' "$cmd" | sed -E 's/ -incremental / /; s/ -use-frontend-parseable-output / /')
+    if [ "$flavor" = inc ]; then
+      # Drop the driver's record of the last build, so that it plans every job again.
+      ofm=$(printf '%s' "$cmd" | grep -o -E -- ' -output-file-map [^ ]+' | head -1 | awk '{print $2}')
+      case "$ofm" in
+        */NitroModules.build/Objects-normal/*)
+          find "$(dirname "$ofm")" -maxdepth 1 \( -name '*.priors' -o -name '*.swiftdeps' \) -delete ;;
+      esac
+    else
+      cmd=$(printf '%s' "$cmd" | sed -E 's/ -incremental / /; s/ -use-frontend-parseable-output / /')
+    fi
     if [ -n "$j" ]; then
       cmd=$(printf '%s' "$cmd" | sed -E "s/ -j[0-9]+ / -j$j /")
     fi
@@ -257,13 +310,22 @@ run_job() { # round iter jobno index-mode
   fi
   printf 'B\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$round" "$iter" "$ln" "$(job_arch "$ln")" "$(job_label "$ln")" "$rc" "$n" "$s" "$e" "$note" >> "$RESULTS"
-  if [ "$rc" -eq 0 ]; then rm -f "$log"; else gzip -f "$log"; fi
+  if [ "$rc" -eq 0 ]; then
+    # Of a passing job keep only the compiler's remarks, in order (what it indexed and
+    # which symbolic interfaces it wrote), if it was asked for any.
+    grep -E 'remark: ' "$log" | sed -E 's#^.*remark: ##' | uniq > "$log.remarks"
+    if [ -s "$log.remarks" ]; then gzip -f "$log.remarks"; else rm -f "$log.remarks"; fi
+    rm -f "$log"
+  else
+    gzip -f "$log"
+  fi
 }
 
-run_round() { # mode module-cache index iterations [jobs]
-  local mode=$1 mc=$2 idx=$3 iters=$4 j=${5:-} round="$1-$2-$3" i ln total failed
+run_round() { # mode module-cache index iterations [jobs [flavor]]
+  local mode=$1 mc=$2 idx=$3 iters=$4 j=${5:-} flavor=${6:-} round="$1-$2-$3" i ln total failed
   [ -n "$j" ] && round="$round-j$j"
-  select_jobs "$j"
+  [ -n "$flavor" ] && round="$round-$flavor"
+  select_jobs "$j" "$flavor"
   total=$(wc -l < "$JOBS" | tr -d ' ')
   if [ "$total" -eq 0 ]; then
     echo "round $round: the driver printed no jobs, skipping"
@@ -352,8 +414,8 @@ summary() {
 phase_a
 if prepare_replay; then
   for spec in $ROUNDS; do
-    IFS=: read -r mode mc idx iters j <<< "$spec"
-    run_round "$mode" "$mc" "$idx" "$iters" "$j"
+    IFS=: read -r mode mc idx iters j flavor <<< "$spec"
+    run_round "$mode" "$mc" "$idx" "$iters" "$j" "$flavor"
   done
 fi
 
