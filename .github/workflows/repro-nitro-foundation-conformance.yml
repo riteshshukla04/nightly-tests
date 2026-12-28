@@ -39,18 +39,16 @@ jobs:
           # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
           # Round 3 (run 52190918614, branch ...-r3): the failing order, staged one compile
           # job at a time, fails every time on Xcode 26.3.
-          # Round 4, here: the same staged order on the other Xcode versions of the runner
-          # image, and on the arm64 runner. Nitro 0.37.2 everywhere.
-          - name: staged-xcode-26.0.1
-            xcode: 26.0.1
-          - name: staged-xcode-26.1.1
-            xcode: 26.1.1
-          - name: staged-xcode-26.2
-            xcode: 26.2.0
-          - name: staged-xcode-26.4.1
-            xcode: 26.4.1
-          - name: staged-xcode-26.3-arm64
-            runner: macos-26
+          # Round 4 (run 52193081703, branch ...-r4): the staged order on other Xcode versions.
+          # Round 5, here: in the staged order the two file groups that use Data, Date or
+          # NSLock never fail. Does one extra line in RuntimeError.swift and HybridView.swift
+          # protect the other two groups as well? Nitro 0.37.2, Xcode 26.3.
+          - name: probe-typealias-nscopying
+            probe: private typealias _NitroIndexProbe = NSCopying
+          - name: probe-optional-date
+            probe: 'private let _nitroIndexProbe: Date? = nil'
+          - name: probe-bridge-date
+            probe: private func _nitroIndexProbe() -> NSDate { return Date() as NSDate }
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -91,6 +89,19 @@ jobs:
             sleep 15
           done
           exit 1
+
+      - name: Add a line to the Swift files of the two affected groups
+        if: ${{ matrix.probe }}
+        env:
+          PROBE: ${{ matrix.probe }}
+        run: |
+          set -euo pipefail
+          for f in core/core/RuntimeError.swift views/HybridView.swift; do
+            p=/tmp/RNApp/node_modules/react-native-nitro-modules/apple/$f
+            test -f "$p"
+            printf '\n%s\n' "$PROBE" >> "$p"
+            tail -3 "$p"
+          done
 
       - name: Change the NitroModules pod's build settings
         env:
@@ -140,17 +151,17 @@ jobs:
           LABEL: '${{ matrix.name }}'
           OUT_DIR: ${{ runner.temp }}/repro-results
           SCHEME: ${{ matrix.scheme || 'NitroModules' }}
-          FULL_BUILDS: ${{ matrix.full-builds || 1 }}
-          FULL_BUILD_BUDGET_MIN: 40
+          FULL_BUILDS: ${{ matrix.full-builds || 8 }}
+          FULL_BUILD_BUDGET_MIN: 28
           TOTAL_BUDGET_MIN: 60
-          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:2 seeded:warm:keep:1' }}
+          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:3' }}
         run: bash .github/scripts/repro-nitro-foundation-conformance.sh
 
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro4-${{ matrix.name }}
+          name: repro5-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14
