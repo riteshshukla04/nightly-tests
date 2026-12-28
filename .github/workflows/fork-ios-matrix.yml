@@ -1,0 +1,62 @@
+# Fork-only check: runs the iOS half of the nightly library matrix with this
+# branch's test action. It leaves out the result collection of the real
+# workflow, so nothing is reported to Discord or Firebase.
+name: 'Fork check: iOS library matrix'
+
+on:
+  push:
+    branches:
+      - 'ci/xcode-26.4.1-ios-matrix'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same nightly as upstream run 52113826546 (2026-12-27), which is the baseline.
+  NIGHTLY_VERSION: 0.90.0-nightly-20261227-487484e8c
+
+jobs:
+  setup:
+    if: github.repository != 'react-native-community/nightly-tests'
+    runs-on: ubuntu-latest
+    outputs:
+      libraries: ${{ steps.read-libraries.outputs.libraries }}
+      library-data: ${{ steps.read-libraries.outputs.library-data }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Read libraries from JSON
+        id: read-libraries
+        run: |
+          echo "libraries=$(cat libraries.json | jq -c 'keys')" >> $GITHUB_OUTPUT
+          echo "library-data=$(cat libraries.json | tr -d '\n')" >> $GITHUB_OUTPUT
+
+  ios:
+    name: '[ios] ${{ matrix.library }}'
+    needs: setup
+    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        library: ${{ fromJSON(needs.setup.outputs.libraries) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Setup node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Test ${{ matrix.library }}
+        uses: ./.github/actions/test-library-on-nightly
+        with:
+          library-npm-package: ${{ fromJSON(needs.setup.outputs.library-data)[matrix.library].installCommand }}
+          platform: ios
+          react-native-version: ${{ env.NIGHTLY_VERSION }}
+          patch-file: ${{ fromJSON(needs.setup.outputs.library-data)[matrix.library].patchFile || '' }}
+          setup-script: ${{ fromJSON(needs.setup.outputs.library-data)[matrix.library].setupScript || '' }}
