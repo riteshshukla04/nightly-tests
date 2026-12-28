@@ -28,8 +28,8 @@ env:
 jobs:
   repro:
     name: '${{ matrix.name }}'
-    runs-on: macos-26-intel
-    timeout-minutes: 120
+    runs-on: ${{ matrix.runner || 'macos-26-intel' }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -37,40 +37,20 @@ jobs:
           # Round 1 (run 52172209079, first commits of this branch): Nitro 0.37.2 / 0.37.1 /
           # index store off / Xcode 26.4.1.
           # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
-          # Its remarks show what every failing compile job did, in this order:
-          #   1. it did not index the Swift standard library (another job already had),
-          #   2. it wrote the symbolic interface of the NitroModules Clang module,
-          #   3. it indexed Foundation, and the errors came out there.
-          # Round 3, here, stages that sequence one compile job at a time.
-          # All jobs: Xcode 26.3 (Swift 6.2.4), like the nightly job.
-          - name: staged-sequence
-            swift-flags: -Xfrontend -Rindexing-system-module -Xfrontend -Rmodule-recovery
-            scheme: NitroModules
-            full-builds: 2
-            rounds: seeded:warm:nosymif:3 seeded:warm:keep:2 seeded:warm:nosymif:2::inc seededfull:warm:nosymif:1 each:warm:fresh:1
-          # Same, and the compiler stops with a stack trace at the first error it reports.
-          - name: staged-sequence-stack-trace
-            swift-flags: -Xfrontend -Rindexing-system-module -Xllvm -swift-diagnostics-assert-on-error
-            scheme: NitroModules
-            full-builds: 2
-            rounds: seeded:warm:nosymif:2
-          # System Swift modules such as Foundation are not indexed (lost its runner in round 2).
-          - name: no-system-module-index
-            swift-flags: -index-ignore-system-modules -Xfrontend -Rindexing-system-module
-            full-builds: 12
-            rounds: none
-          # An app that also has a Nitro library, as in the nightly job.
-          - name: with-nitro-fetch
-            packages: react-native-nitro-fetch react-native-nitro-modules@0.37.2
-            full-builds: 10
-            rounds: none
-          # Same app, index-while-building off for the NitroModules pod only: does the
-          # failure go away, or move to the next pod that mixes Swift and C++?
-          - name: with-nitro-fetch-nitromodules-index-off
-            packages: react-native-nitro-fetch react-native-nitro-modules@0.37.2
-            pod-xcconfig: COMPILER_INDEX_STORE_ENABLE=NO
-            full-builds: 10
-            rounds: none
+          # Round 3 (run 52190918614, branch ...-r3): the failing order, staged one compile
+          # job at a time, fails every time on Xcode 26.3.
+          # Round 4, here: the same staged order on the other Xcode versions of the runner
+          # image, and on the arm64 runner. Nitro 0.37.2 everywhere.
+          - name: staged-xcode-26.0.1
+            xcode: 26.0.1
+          - name: staged-xcode-26.1.1
+            xcode: 26.1.1
+          - name: staged-xcode-26.2
+            xcode: 26.2.0
+          - name: staged-xcode-26.4.1
+            xcode: 26.4.1
+          - name: staged-xcode-26.3-arm64
+            runner: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -113,9 +93,8 @@ jobs:
           exit 1
 
       - name: Change the NitroModules pod's build settings
-        if: ${{ matrix.swift-flags || matrix.pod-xcconfig }}
         env:
-          SWIFT_FLAGS: ${{ matrix.swift-flags }}
+          SWIFT_FLAGS: ${{ matrix.swift-flags || '-Xfrontend -Rindexing-system-module' }}
           POD_XCCONFIG: ${{ matrix.pod-xcconfig }}
         run: |
           set -euo pipefail
@@ -132,7 +111,7 @@ jobs:
       - name: Setup xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: '26.3.0'
+          xcode-version: ${{ matrix.xcode || '26.3.0' }}
       - name: Install pods
         run: |
           cd /tmp/RNApp/ios
@@ -160,18 +139,18 @@ jobs:
         env:
           LABEL: '${{ matrix.name }}'
           OUT_DIR: ${{ runner.temp }}/repro-results
-          SCHEME: ${{ matrix.scheme || 'RNApp' }}
-          FULL_BUILDS: ${{ matrix.full-builds }}
+          SCHEME: ${{ matrix.scheme || 'NitroModules' }}
+          FULL_BUILDS: ${{ matrix.full-builds || 1 }}
           FULL_BUILD_BUDGET_MIN: 40
-          TOTAL_BUDGET_MIN: 70
-          ROUNDS: ${{ matrix.rounds }}
+          TOTAL_BUDGET_MIN: 60
+          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:2 seeded:warm:keep:1' }}
         run: bash .github/scripts/repro-nitro-foundation-conformance.sh
 
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro3-${{ matrix.name }}
+          name: repro4-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14
