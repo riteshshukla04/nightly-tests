@@ -39,16 +39,20 @@ jobs:
           # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
           # Round 3 (run 52190918614, branch ...-r3): the failing order, staged one compile
           # job at a time, fails every time on Xcode 26.3.
-          # Round 4 (run 52193081703, branch ...-r4): the staged order on other Xcode versions.
-          # Round 5, here: in the staged order the two file groups that use Data, Date or
-          # NSLock never fail. Does one extra line in RuntimeError.swift and HybridView.swift
-          # protect the other two groups as well? Nitro 0.37.2, Xcode 26.3.
-          - name: probe-typealias-nscopying
-            probe: private typealias _NitroIndexProbe = NSCopying
-          - name: probe-optional-date
-            probe: 'private let _nitroIndexProbe: Date? = nil'
-          - name: probe-bridge-date
-            probe: private func _nitroIndexProbe() -> NSDate { return Date() as NSDate }
+          # Round 4 (run 52193081703, branch ...-r4): staged order on other Xcode versions:
+          # 26.1.1 passes, 26.2 fails.
+          # Round 5 (run 52193308785, branch ...-r5): one extra line in the affected files.
+          # Round 6, here: is it the compiler or the SDK that differs between Xcode 26.1.1
+          # and 26.2? Staged order with one Xcode's compiler and the other Xcode's SDK.
+          - name: compiler-26.2-sdk-26.1
+            xcode: 26.2.0
+            sdk-from-xcode: '26.1.1'
+          - name: compiler-26.3-sdk-26.1
+            xcode: 26.3.0
+            sdk-from-xcode: '26.1.1'
+          - name: compiler-26.1.1-sdk-26.2
+            xcode: 26.1.1
+            sdk-from-xcode: '26.2'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -151,17 +155,28 @@ jobs:
           LABEL: '${{ matrix.name }}'
           OUT_DIR: ${{ runner.temp }}/repro-results
           SCHEME: ${{ matrix.scheme || 'NitroModules' }}
-          FULL_BUILDS: ${{ matrix.full-builds || 8 }}
+          FULL_BUILDS: ${{ matrix.full-builds || 1 }}
           FULL_BUILD_BUDGET_MIN: 28
+          SDK_FROM_XCODE: ${{ matrix.sdk-from-xcode }}
           TOTAL_BUDGET_MIN: 60
-          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:3' }}
-        run: bash .github/scripts/repro-nitro-foundation-conformance.sh
+          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:2 seeded:warm:keep:1' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$SDK_FROM_XCODE" ]; then
+            app=$(ls -d /Applications/Xcode_"$SDK_FROM_XCODE"*.app | head -1)
+            sdk=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphonesimulator --show-sdk-path)
+            test -d "$sdk"
+            echo "compiler: $(xcrun swift-frontend -version 2>&1 | head -1)"
+            echo "SDK: $sdk ($(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk/SDKSettings.plist"))"
+            export XCODEBUILD_EXTRA="SDKROOT=$sdk"
+          fi
+          bash .github/scripts/repro-nitro-foundation-conformance.sh
 
       - name: Upload results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro5-${{ matrix.name }}
+          name: repro6-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14
