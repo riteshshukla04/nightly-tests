@@ -51,6 +51,7 @@ SCHEME=${SCHEME:-RNApp}                # NitroModules = build only that pod and 
 ROUNDS=${ROUNDS:-"each:warm:fresh:3 each:warm:fresh-noclang:2 each:warm:fresh-nosystem:2 each:warm:fresh:2:16 each:warm:fresh:2:1 all:warm:fresh:8 all:cold:fresh:6 all:cold:off:4 each:cold:fresh:1"}
 JOBS_OVERRIDE=${JOBS_OVERRIDE:-}       # default -jN for rounds that do not name one
 XCODEBUILD_EXTRA=${XCODEBUILD_EXTRA:-} # extra build settings, e.g. COMPILER_INDEX_STORE_ENABLE=NO
+XCODE_SDK=${XCODE_SDK:-iphonesimulator} # SDK name, or the full path of an SDK (e.g. another Xcode's)
 DERIVED_DATA=${DERIVED_DATA:-}         # empty on CI: Xcode's default location, as in the nightly job
 SIG="not found in referenced module 'Foundation'"
 [ "$ROUNDS" = none ] && ROUNDS=""
@@ -75,6 +76,7 @@ over_budget() { [ "$(date +%s)" -ge $(( START + $1 * 60 )) ]; }
   echo "react-native: $(node -p "require('$APP_DIR/node_modules/react-native/package.json').version" 2>/dev/null)"
   echo "scheme: $SCHEME"
   echo "xcodebuild extra: ${XCODEBUILD_EXTRA:-none}"
+  echo "sdk: $XCODE_SDK"
   echo "extra swift flags on NitroModules: $(grep -m1 -o -E 'OTHER_SWIFT_FLAGS"\] = .*' "$APP_DIR/node_modules/react-native-nitro-modules/NitroModules.podspec" 2>/dev/null | cut -d= -f2- || true)"
   echo "rounds: $ROUNDS"
 } | tee "$OUT_DIR/environment.txt"
@@ -100,7 +102,7 @@ wipe_derived_data() {
 }
 
 full_build() { # $1 = log file
-  local args=(build -workspace RNApp.xcworkspace -scheme "$SCHEME" -sdk iphonesimulator)
+  local args=(build -workspace RNApp.xcworkspace -scheme "$SCHEME" -sdk "$XCODE_SDK")
   [ -n "$DERIVED_DATA" ] && args+=(-derivedDataPath "$DERIVED_DATA")
   # shellcheck disable=SC2086
   (cd "$APP_DIR/ios" && xcodebuild "${args[@]}" $XCODEBUILD_EXTRA) > "$1" 2>&1

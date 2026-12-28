@@ -168,7 +168,7 @@ jobs:
             test -d "$sdk"
             echo "compiler: $(xcrun swift-frontend -version 2>&1 | head -1)"
             echo "SDK: $sdk ($(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk/SDKSettings.plist"))"
-            export XCODEBUILD_EXTRA="SDKROOT=$sdk"
+            export XCODE_SDK="$sdk"
           fi
           bash .github/scripts/repro-nitro-foundation-conformance.sh
 
