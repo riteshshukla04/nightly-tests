@@ -34,25 +34,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Round 1 (run 52172209079, first commits of this branch): Nitro 0.37.2 / 0.37.1 /
-          # index store off / Xcode 26.4.1.
-          # Round 2 (run 52184794608, branch ...-r2): remarks, stack trace, index variants.
-          # Round 3 (run 52190918614, branch ...-r3): the failing order, staged one compile
-          # job at a time, fails every time on Xcode 26.3.
-          # Round 4 (run 52193081703, branch ...-r4): staged order on other Xcode versions:
-          # 26.1.1 passes, 26.2 fails.
-          # Round 5 (run 52193308785, branch ...-r5): one extra line in the affected files.
-          # Round 6, here: is it the compiler or the SDK that differs between Xcode 26.1.1
-          # and 26.2? Staged order with one Xcode's compiler and the other Xcode's SDK.
-          - name: compiler-26.2-sdk-26.1
-            xcode: 26.2.0
-            sdk-from-xcode: '26.1.1'
-          - name: compiler-26.3-sdk-26.1
-            xcode: 26.3.0
-            sdk-from-xcode: '26.1.1'
-          - name: compiler-26.1.1-sdk-26.2
-            xcode: 26.1.1
-            sdk-from-xcode: '26.2'
+          # Rounds 1 to 6: see the earlier commits of this branch (branches ...-r2 to ...-r6).
+          # Round 5 found that `Date() as NSDate` in the two affected files protects them and
+          # that a typealias to NSCopying does not.
+          # Round 7, here: which part of that line matters? Staged order, Xcode 26.3.
+          - name: probe-reference-convertible
+            probe: 'private func _nitroIndexProbe<T: ReferenceConvertible>(_ type: T.Type) -> T.ReferenceType.Type { return T.ReferenceType.self }'
+          - name: probe-nsdate-only
+            probe: 'private func _nitroIndexProbe() -> NSDate? { return nil }'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -159,7 +148,7 @@ jobs:
           FULL_BUILD_BUDGET_MIN: 28
           SDK_FROM_XCODE: ${{ matrix.sdk-from-xcode }}
           TOTAL_BUDGET_MIN: 60
-          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:2 seeded:warm:keep:1' }}
+          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:3' }}
         run: |
           set -euo pipefail
           if [ -n "$SDK_FROM_XCODE" ]; then
@@ -176,7 +165,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro6-${{ matrix.name }}
+          name: repro7-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14
