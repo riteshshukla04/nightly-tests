@@ -34,14 +34,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Rounds 1 to 6: see the earlier commits of this branch (branches ...-r2 to ...-r6).
-          # Round 5 found that `Date() as NSDate` in the two affected files protects them and
-          # that a typealias to NSCopying does not.
-          # Round 7, here: which part of that line matters? Staged order, Xcode 26.3.
-          - name: probe-reference-convertible
-            probe: 'private func _nitroIndexProbe<T: ReferenceConvertible>(_ type: T.Type) -> T.ReferenceType.Type { return T.ReferenceType.self }'
-          - name: probe-nsdate-only
-            probe: 'private func _nitroIndexProbe() -> NSDate? { return nil }'
+          # Rounds 1 to 7: see the earlier commits of this branch (branches ...-r2 to ...-r7).
+          # Round 6 again: is it the compiler or the SDK that differs between Xcode 26.1.1
+          # (staged order passes) and 26.2 (fails)? xcodebuild only accepts SDKs inside the
+          # selected Xcode, so the other Xcode's SDK is linked into it on this throwaway runner.
+          - name: compiler-26.2-sdk-26.1
+            xcode: 26.2.0
+            sdk-from-xcode: '26.1.1'
+          - name: compiler-26.3-sdk-26.1
+            xcode: 26.3.0
+            sdk-from-xcode: '26.1.1'
+          - name: compiler-26.1.1-sdk-26.2
+            xcode: 26.1.1
+            sdk-from-xcode: '26.2'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,16 +153,20 @@ jobs:
           FULL_BUILD_BUDGET_MIN: 28
           SDK_FROM_XCODE: ${{ matrix.sdk-from-xcode }}
           TOTAL_BUDGET_MIN: 60
-          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:3' }}
+          ROUNDS: ${{ matrix.rounds || 'seeded:warm:nosymif:2 seeded:warm:keep:1' }}
         run: |
           set -euo pipefail
           if [ -n "$SDK_FROM_XCODE" ]; then
             app=$(ls -d /Applications/Xcode_"$SDK_FROM_XCODE"*.app | head -1)
-            sdk=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphonesimulator --show-sdk-path)
-            test -d "$sdk"
+            src=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphonesimulator --show-sdk-path)
+            src=$(cd "$src" && pwd -P)
+            ver=$(/usr/libexec/PlistBuddy -c 'Print :Version' "$src/SDKSettings.plist")
+            dst="$(xcode-select -p)/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator$ver.sdk"
             echo "compiler: $(xcrun swift-frontend -version 2>&1 | head -1)"
-            echo "SDK: $sdk ($(/usr/libexec/PlistBuddy -c 'Print :Version' "$sdk/SDKSettings.plist"))"
-            export XCODE_SDK="$sdk"
+            echo "linking SDK $ver: $dst -> $src"
+            sudo ln -sfn "$src" "$dst"
+            xcodebuild -showsdks | grep -i simulator || true
+            export XCODE_SDK="iphonesimulator$ver"
           fi
           bash .github/scripts/repro-nitro-foundation-conformance.sh
 
@@ -165,7 +174,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: repro7-${{ matrix.name }}
+          name: repro6b-${{ matrix.name }}
           path: ${{ runner.temp }}/repro-results
           if-no-files-found: warn
           retention-days: 14
